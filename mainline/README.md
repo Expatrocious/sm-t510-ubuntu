@@ -208,12 +208,15 @@ that is `secure@e0000000` with `no-map`.
 SPEEDY is Samsung's one-wire bus to the S2MPU08 PMIC (and the codec inside it).
 The driver `drivers/i2c/busses/i2c-exynos-speedy.c` (after Samsung's) sends
 every transfer through the batcher IP, which takes a hardware semaphore shared
-with the ACPM firmware (it changes the DVFS voltages over the same bus). A
-SPEEDY address is 12 bits: block number (0 TOP, 1 PMIC, 2 RTC, 3/7 codec) and
-register; the adapter turns the usual pair of I2C messages "register + read"
-into one transfer, so regmap-i2c works without changes to the I2C core
-(Samsung patched i2c-core). Debugging: `tools/speedy-read.py BUS DEV REG [N]`
-(read-only).
+with the ACPM firmware (it changes the DVFS voltages over the same bus). The
+semaphore alone does not keep the two apart: a transfer during a frequency
+request can stop the whole SoC, and the watchdog restarts it with nothing in
+the log. So `exynos_speedy_bus_lock()` is held for every SPEEDY transfer and
+for every ACPM request (patch 0082). A SPEEDY address is 12 bits: block number
+(0 TOP, 1 PMIC, 2 RTC, 3/7 codec) and register; the adapter turns the usual
+pair of I2C messages "register + read" into one transfer, so regmap-i2c works
+without changes to the I2C core (Samsung patched i2c-core). Debugging:
+`tools/speedy-read.py BUS DEV REG [N]` (read-only).
 
 On 4.4 the PMIC was driven through the ACPM firmware (`exynos_acpm_read_reg`),
 and only the codec used SPEEDY directly; on mainline the PMIC goes directly

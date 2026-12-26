@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Expatrocious <92207774+Expatrocious@users.noreply.github.com>
+Subject: [PATCH 82/82] i2c: exynos-speedy, firmware: exynos-acpm: one bus, one
+ master at a time
+
+The S2MPU08 (RTC, regulators, codec) hangs on the SPEEDY bus, and that bus
+has two masters: this driver, and the APM firmware, which sets the DVFS
+voltages over it whenever the kernel asks for another frequency through
+ACPM. The batcher's hardware semaphore is meant to keep the two apart, but
+it does not: now and then a transfer that meets a frequency request stops
+the whole SoC. Nothing gets into the log, and the watchdog restarts the
+tablet.
+
+Measured on an SM-T510 (Linux 7.3 with this series):
+
+- RTC read in a loop while scaling_max_freq of both clusters goes up and
+  down in a loop: frozen before the 10th read. The same with fixed
+  frequencies: 134,730 reads in 60 s, no freeze.
+- Capture opened and closed in a loop with schedutil: 4 freezes in 311
+  rounds (stereo), 2 in 56 (8 channels). With fixed frequencies: none in
+  800 rounds.
+- With this change and the frequencies going up and down all the time:
+  292,530 RTC reads in 6 minutes, 1,000 rounds of capture and 200 of
+  playback, no freeze and no error.
+
+Every frequency request goes through acpm_do_xfer(), which waits for the
+firmware's answer, so one mutex around that call and around
+speedy_transfer() is enough. SPEEDY transfers are rare, so a frequency
+request hardly ever has to wait. Late in a shutdown or restart, where i2c
+must not sleep, the lock is only tried.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/firmware/samsung/exynos-acpm.c    | 30 +++++++++++++++------
+ drivers/i2c/busses/i2c-exynos-speedy.c    | 33 ++++++++++++++++++++++-
+ include/linux/soc/samsung/exynos-speedy.h | 29 ++++++++++++++++++++
+ 3 files changed, 83 insertions(+), 9 deletions(-)
+ create mode 100644 include/linux/soc/samsung/exynos-speedy.h
+
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index 71a0e75e1..f9081b04d 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -28,6 +28,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
++#include <linux/soc/samsung/exynos-speedy.h>
+ #include <linux/types.h>
+ #include <linux/unaligned.h>
+ 
+@@ -476,14 +477,8 @@ static int acpm_wait_for_message_response(struct acpm_chan *achan,
+ 	return acpm_dequeue_by_polling(achan, xfer);
+ }
+ 
+-/**
+- * acpm_do_xfer() - do one transfer.
+- * @handle:	pointer to the acpm handle.
+- * @xfer:	transfer to initiate and wait for response.
+- *
+- * Return: 0 on success, -errno otherwise.
+- */
+-int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
++static int __acpm_do_xfer(struct acpm_handle *handle,
++			  const struct acpm_xfer *xfer)
+ {
+ 	struct acpm_info *acpm = handle_to_acpm_info(handle);
+ 	struct exynos_mbox_msg msg;
+@@ -538,6 +533,25 @@ int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
+ 	return acpm_wait_for_message_response(achan, xfer);
+ }
+ 
++/**
++ * acpm_do_xfer() - do one transfer.
++ * @handle:	pointer to the acpm handle.
++ * @xfer:	transfer to initiate and wait for response.
++ *
++ * The firmware may set voltages for it over the SPEEDY bus, which this kernel
++ * must leave alone meanwhile: see linux/soc/samsung/exynos-speedy.h.
++ *
++ * Return: 0 on success, -errno otherwise.
++ */
++int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
++{
++	bool locked = exynos_speedy_bus_lock();
++	int ret = __acpm_do_xfer(handle, xfer);
++
++	exynos_speedy_bus_unlock(locked);
++	return ret;
++}
++
+ /**
+  * acpm_set_xfer() - initialize an ACPM IPC transfer structure.
+  * @xfer:	pointer to the ACPM transfer structure that is being initialized.
+diff --git a/drivers/i2c/busses/i2c-exynos-speedy.c b/drivers/i2c/busses/i2c-exynos-speedy.c
+index 6e9f4f75e..51bf3dcbb 100644
+--- a/drivers/i2c/busses/i2c-exynos-speedy.c
++++ b/drivers/i2c/busses/i2c-exynos-speedy.c
+@@ -6,7 +6,8 @@
+  * Exynos 7885/7904 and similar SoCs. The ACPM firmware on the APM core uses
+  * the same bus, so every transfer goes through the IP batcher: the AP writes a
+  * list of register writes into the batcher, the batcher takes the shared
+- * hardware semaphore, replays the list and releases the semaphore.
++ * hardware semaphore, replays the list and releases the semaphore. That alone
++ * does not keep the two apart, see exynos_speedy_bus_lock().
+  *
+  * A SPEEDY address is 12 bits: device id (bits 11:8) and register (7:0).
+  * Clients are I2C devices at the device id; the usual "write register number,
+@@ -21,9 +22,12 @@
+ #include <linux/i2c.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/soc/samsung/exynos-speedy.h>
+ 
+ #define SPEEDY_CTRL			0x000
+ #define SPEEDY_FIFO_CTRL		0x004
+@@ -121,6 +125,30 @@ struct exynos_speedy {
+ 	u32 int_en;
+ };
+ 
++/* held for every SPEEDY transfer and for every request to the ACPM firmware */
++static DEFINE_MUTEX(exynos_speedy_bus);
++
++/*
++ * Returns whether the lock was taken. Late in a shutdown or restart, where
++ * nothing may sleep any more, it is only tried.
++ */
++bool exynos_speedy_bus_lock(void)
++{
++	if (system_state > SYSTEM_RUNNING && !preemptible())
++		return mutex_trylock(&exynos_speedy_bus);
++
++	mutex_lock(&exynos_speedy_bus);
++	return true;
++}
++EXPORT_SYMBOL_GPL(exynos_speedy_bus_lock);
++
++void exynos_speedy_bus_unlock(bool locked)
++{
++	if (locked)
++		mutex_unlock(&exynos_speedy_bus);
++}
++EXPORT_SYMBOL_GPL(exynos_speedy_bus_unlock);
++
+ static void batcher_reset_program(struct exynos_speedy *speedy)
+ {
+ 	speedy->cmd_buffer = BATCHER_INIT_CMD;
+@@ -310,8 +338,10 @@ static int speedy_transfer(struct exynos_speedy *speedy, bool write,
+ 			   u16 address, u8 *buf, unsigned int len)
+ {
+ 	unsigned int i, rx_slot;
++	bool locked;
+ 	int ret;
+ 
++	locked = exynos_speedy_bus_lock();
+ 	batcher_begin(speedy);
+ 	batcher_write(speedy, SPEEDY_CTRL_RESET_VALUE | SPEEDY_ENABLE, SPEEDY_CTRL);
+ 	speedy_queue_cmd(speedy, write, address, len);
+@@ -341,6 +371,7 @@ static int speedy_transfer(struct exynos_speedy *speedy, bool write,
+ 		/* the I2C core retries -EAGAIN adap->retries times */
+ 		ret = -EAGAIN;
+ 	}
++	exynos_speedy_bus_unlock(locked);
+ 	return ret;
+ }
+ 
+diff --git a/include/linux/soc/samsung/exynos-speedy.h b/include/linux/soc/samsung/exynos-speedy.h
+new file mode 100644
+index 000000000..992c6054d
+--- /dev/null
++++ b/include/linux/soc/samsung/exynos-speedy.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __LINUX_SOC_SAMSUNG_EXYNOS_SPEEDY_H
++#define __LINUX_SOC_SAMSUNG_EXYNOS_SPEEDY_H
++
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++/*
++ * The SPEEDY bus to the PMIC has two masters: this kernel, and the APM firmware,
++ * which sets the DVFS voltages over it whenever the kernel asks for another
++ * frequency. On the Exynos 7885/7904 the hardware semaphore of the IP batcher
++ * does not keep them apart: a transfer during such a request can stop the whole
++ * SoC, until the watchdog resets it. Take this lock around either of the two.
++ */
++#if IS_REACHABLE(CONFIG_I2C_EXYNOS_SPEEDY)
++bool exynos_speedy_bus_lock(void);
++void exynos_speedy_bus_unlock(bool locked);
++#else
++static inline bool exynos_speedy_bus_lock(void)
++{
++	return false;
++}
++
++static inline void exynos_speedy_bus_unlock(bool locked)
++{
++}
++#endif
++
++#endif
+-- 
+2.56.1
+
